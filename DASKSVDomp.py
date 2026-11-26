@@ -50,7 +50,7 @@ def _reemplazar_atomos(D, Y, X, atomos, generator=None):
         D[:, atomos[n_desde_datos:]] = F.normalize(aleatorios, p=2, dim=0)
 
 
-def update_dictionary_approx(D, Y, X, generator=None):
+def update_dictionary_approx(D, Y, X, generator=None, reemplazar=True):
     """
     Actualización de diccionario de K-SVD aproximado (una iteración de
     potencia por átomo en lugar de la SVD de E_k).
@@ -59,8 +59,8 @@ def update_dictionary_approx(D, Y, X, generator=None):
     Y: (n_features, n_samples)
     X: (n_atoms, n_samples)   — se modifica en el lugar
 
-    Los átomos sin uso o degenerados se reemplazan por las señales peor
-    representadas al final del barrido.
+    Si reemplazar=True, los átomos sin uso o degenerados se reemplazan por
+    las señales peor representadas al final del barrido.
     """
     a_reemplazar = []
 
@@ -103,7 +103,7 @@ def update_dictionary_approx(D, Y, X, generator=None):
         D[:, k] = d
         X[k, indices] = new_g
 
-    if a_reemplazar:
+    if reemplazar and a_reemplazar:
         _reemplazar_atomos(D, Y, X, a_reemplazar, generator)
 
     return D, X
@@ -141,7 +141,9 @@ def KSVD_gpu(Y, n_atoms, sparsity_level, n_iter, verbose=True,
             warnings.warn(f"[KSVD] iteración {j}: OMP devolvió valores NaN/Inf")
 
         D_old = D.clone()
-        D, X = update_dictionary_approx(D, Y, X, generator)
+        # en la última iteración no se reemplazan átomos: quedarían sin coeficientes
+        ultima = j == n_iter - 1
+        D, X = update_dictionary_approx(D, Y, X, generator, reemplazar=not ultima)
         if not tc.isfinite(D).all():
             warnings.warn(f"[KSVD] iteración {j}: el diccionario tiene NaN/Inf")
 
@@ -204,10 +206,16 @@ class DASKsvd2:
     def __init__(self, X, Y, p_percent, sparsity, redundance, ItDas=20, ItKsvd=15,
                  pdescuento=0.5, addnoice=0.1, discMeasureParams=(1, 0), device='cpu',
                  seed=None):
+        X = tc.as_tensor(X)
+        Y = tc.as_tensor(Y)
         if X.dim() != 2:
             raise ValueError(f"X debe ser 2D (samples x features); forma recibida {tuple(X.shape)}")
         if Y.dim() != 1 or Y.size(0) != X.size(0):
             raise ValueError("Y debe ser un vector con un label por cada fila de X")
+        if not 0 < p_percent <= 1:
+            raise ValueError("p_percent debe cumplir 0 < p_percent <= 1")
+        if not 0 < pdescuento <= 1:
+            raise ValueError("pdescuento debe cumplir 0 < pdescuento <= 1")
         if not 0 < sparsity <= 1:
             raise ValueError("sparsity debe cumplir 0 < sparsity <= 1")
         if ItDas < 1 or ItKsvd < 1:
@@ -247,8 +255,8 @@ class DASKsvd2:
                 f"(la clase menos frecuente tiene {int(tc.min(self.countclass))})")
 
         self.natoms = int(self.r * self.X.shape[1])
-        if self.natoms < 1:
-            raise ValueError("redundance * n_features debe dar al menos 1 átomo")
+        if self.natoms < self.ntargets.numel():
+            raise ValueError("redundance * n_features debe dar al menos un átomo por clase")
 
         self.D_Phi = None
 
@@ -306,12 +314,13 @@ class DASKsvd2:
             coefDisc, bestclass, _, frecuencias = self.DiscAtoms(
                 Xsub, gamma, Phi, self.targets[indices], params)
             coefDisc = tc.nan_to_num(coefDisc, nan=0.0)
+            usados = frecuencias.amax(dim=0) > 0      # átomos activos en alguna muestra
 
             # Extracción del mejor átomo de cada clase
             for gridit in range(numgrilla):
                 elegidos = tc.zeros(self.natoms, dtype=tc.bool, device=self.X.device)
                 for itcl in range(ncl):
-                    seleccion = bestclass == itcl
+                    seleccion = (bestclass == itcl) & usados & ~elegidos
                     if seleccion.any():
                         puntaje = tc.where(seleccion, coefDisc[gridit], -float("inf"))
                     else:
@@ -359,6 +368,9 @@ class DASKsvd2:
         labels     : (N,)
         parametros : (n_pares, 2)
 
+        Los átomos sin uso (frecuencia 0 en todas las clases) quedan con c1 = 0
+        y deben excluirse de la selección (se hace en fit).
+
         Medidas, comparando la clase principal c1 y la secundaria c2 de cada átomo
         (las dos de mayor frecuencia de activación):
           m_af : frecuencia de activación       (f1 - f2) / f1
@@ -375,11 +387,11 @@ class DASKsvd2:
         ar = tc.arange(G.size(1), device=G.device)
 
         # -- Frecuencia de activación
-        frec = (M @ (G != 0).to(G.dtype)) / n_cl             # (n_clases, n_atoms)
+        frec = (M @ (G.abs() >= TOL_SOPORTE).to(G.dtype)) / n_cl             # (n_clases, n_atoms)
         orden = tc.argsort(frec, dim=0, descending=True, stable=True)
         c1, c2 = orden[0], orden[1]
         f1, f2 = frec[c1, ar], frec[c2, ar]
-        m_af = (f1 - f2) / f1                                # NaN si f1 == 0 (se anula en fit)
+        m_af = tc.where(f1 > 0, (f1 - f2) / f1, tc.zeros_like(f1))
 
         # -- Magnitud de coeficiente
         mag = (M @ G.abs()) / n_cl
