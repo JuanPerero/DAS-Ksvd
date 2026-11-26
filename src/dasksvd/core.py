@@ -1,6 +1,9 @@
 """
 DAS-KSVD: aprendizaje de diccionarios discriminativos con K-SVD + OMP.
 
+La codificación OMP se delega a ``ompingpu.omp_batch`` (dependencia externa);
+ver ``dasksvd.set_omp_function`` para usar otra implementación.
+
 Funciona en CPU o GPU: todos los tensores se crean en el device y con el
 dtype de los datos de entrada.
 """
@@ -8,7 +11,8 @@ import warnings
 
 import torch as tc
 from torch.nn import functional as F
-from ompingpu import omp_batch
+
+from ._omp import omp_batch
 
 
 # Umbral para considerar que un coeficiente es "usado" (distinto de cero)

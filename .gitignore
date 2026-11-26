@@ -1,4 +1,11 @@
 ExtractorDatos.ipynb
+
 __pycache__/
 *.pyc
 *.pth
+
+# empaquetado
+build/
+dist/
+*.egg-info/
+src/dasksvd/_version.py

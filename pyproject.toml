@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dasksvd"
+dynamic = ["version"]
+description = "DAS-KSVD: aprendizaje de diccionarios discriminativos (K-SVD + OMP) en PyTorch, CPU/GPU"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "JuanPerero" }]
+dependencies = [
+    "torch>=2.0",
+]
+# ompingpu (omp_batch) es una dependencia externa que se instala aparte:
+# no está publicada en PyPI. Ver README.
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.urls]
+Repository = "https://github.com/JuanPerero/DAS-Ksvd"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools_scm]
+# versión tomada de los tags de git (v0.1.0, v0.2.0, ...)
+version_file = "src/dasksvd/_version.py"
+fallback_version = "0.0.0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
