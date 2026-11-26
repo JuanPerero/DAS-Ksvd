@@ -4,26 +4,81 @@ from torch.nn import functional as F
 import torch
 from ompingpu import *
 
+# Version 4 del algoritmo DASKSVD, con modificacion para robustecer la actualización de átomos.
 
-def update_dictionary_approx(D, Y, X):
-    for k in range(D.size(1)):
-        # Indices where atom k is used
-        indices = X[k, :] >= 1e-10    # Modifiqué el original -> "tc.nonzero(X[k, :], as_tuple=False).squeeze()"  porque 0 me parece demasiado estricto, por lo tanto anulo las componentes cercanas a cero
+def update_dictionary_approx_3(D, Y, X):
+    """versión 4: KSVD aproximado, con reemplazo de átomos degenerados
+    y actualización de coeficientes restaurada."""
+
+    n_atoms = D.size(1)
+
+    for k in range(n_atoms):
+        indices = tc.abs(X[k, :]) >= 1e-10
         if indices.sum() == 0:
             continue
-        
+
         g = X[k, indices]
-        # Restrict to columns where the atom is used
-        D[:, k] = 0
-        Ek = Y[:, indices] - tc.matmul(D, X[:, indices])   # Error sin considerar el atomo "k", ya que fue anulado
-        d = Ek @ g.T
-        d /= tc.norm(d)
+
+        if tc.any(tc.isnan(g)) or tc.any(tc.isinf(g)):
+            print(f"[k={k}] g ya viene corrupto (NaN/Inf) antes del update; se omite")
+            continue
+
+        d_old = D[:, k].clone()   # por si hay que revertir
+        D[:, k] = 0               # excluir la contribución propia de este átomo
+
+        # d = E_k @ g, sin materializar E_k completo
+        d = Y[:, indices] @ g.T - tc.matmul(D, (X[:, indices] @ g.T))
+
+        if tc.any(tc.isnan(d)) or tc.any(tc.isinf(d)):
+            print(f"[k={k}] d corrupto al calcularlo; se revierte y se omite")
+            D[:, k] = d_old
+            continue
+
+        d_norm = tc.norm(d)
+
+        if d_norm < 1e-8:
+            # átomo degenerado: D[:, k] sigue en cero acá
+            residual = Y - tc.matmul(D, X)
+            res_norms = tc.norm(residual, dim=0)
+            sig_norms = tc.norm(Y, dim=0)
+            valid = sig_norms > 1e-8
+
+            if valid.any():
+                res_norms_masked = res_norms.clone()
+                res_norms_masked[~valid] = -1.0
+                peor = tc.argmax(res_norms_masked)
+                d = Y[:, peor] / sig_norms[peor]
+            else:
+                d = tc.randn(D.size(0), dtype=D.dtype, device=D.device)
+                d = d / tc.norm(d)
+
+            D[:, k] = d
+            X[k, :] = 0            # este átomo arranca "limpio", sin soporte
+            continue
+
+        d = d / d_norm
+
+        # recalcular coeficientes ANTES de pisar D[:, k], usando D con la
+        # columna k todavía en cero (si no, el átomo nuevo se contaría a sí mismo)
+        dD = tc.matmul(d, D)
+        new_g = tc.matmul(d, Y[:, indices]) - tc.matmul(dD, X[:, indices])
+
+        if tc.any(tc.isnan(d)) or tc.any(tc.isinf(d)) or \
+           tc.any(tc.isnan(new_g)) or tc.any(tc.isinf(new_g)):
+            print(f"[k={k}] NaN/Inf tras recalcular coeficientes; se revierte y se omite")
+            D[:, k] = d_old
+            continue
+
+        if new_g.abs().max() > 1e5:
+            print(f"[k={k}] coeficientes grandes ({new_g.abs().max().item():.3e}), revisar")
+
         D[:, k] = d
-        X[k, indices] = d.T @ Ek # (Ek.T @ d).T # g = Ek.T @ d
+        X[k, indices] = new_g
+
     return D, X
 
 
-def KSVD_gpu(Y, n_atoms, sparsity_level, n_iter):
+def KSVD_gpu(Y, n_atoms, sparsity_level, n_iter, verbose=True, **kwargs):
     """
     K-SVD algorithm
     Y: data to encode (n_features, n_samples)
@@ -31,6 +86,8 @@ def KSVD_gpu(Y, n_atoms, sparsity_level, n_iter):
     sparsity_level: maximum number of non-zero coefficients
     n_iter: number of iterations
     """
+
+    omp_batch_size = kwargs.get("omp_batch_size", 2000)
     
     n_features = Y.size(0)
     D = F.normalize(tc.randn(n_features, n_atoms, device=Y.device), p=2, dim=0)    
@@ -38,25 +95,26 @@ def KSVD_gpu(Y, n_atoms, sparsity_level, n_iter):
     Ycpu = np.asfortranarray(np.double(Y.to("cpu").numpy()))
 
     for j in range(n_iter):
-        DTD = torch.matmul(D.T,D)
-        
-        X = omp_batch(D, Y, XTX=DTD, n_nonzero_coefs=k,tol=1e-8).T  #OMP_cholesky(D, Y, k)            # chekear calor de sparsity, a ves si es entero
-        #X = omp_v3(D, Y, DTD, n_nonzero_coefs=k,tol=1e-8).T
-
-        # Thresholding para eliminar valores chicos
-        #X[tc.abs(X) < 1e-1] = 0             # El thresholding es necesario para metodos como ADMM, innesesario para OMP. Se desconoce el umbralado necesario
-
-        # Detectar si un elemento de X es infinito
+        DTD = torch.matmul(D.T,D)      
+        X = omp_batch(D, Y, XTX=DTD, n_nonzero_coefs=k,tol=1e-8,batch_size=omp_batch_size).T  
         if tc.any(tc.isinf(X)):
             print("Error en la matriz X")
-        D_old = D.clone()
-        D, X = update_dictionary_approx(D, Y, X)
 
+        if((D==0).sum()>0):
+            print((D==0).sum())
+
+        
+        D_old = D.clone()
+        D, X = update_dictionary_approx_3(D, Y, X)
+        if torch.any(torch.isnan(D)):
+            print("Error en la matriz D")
         converg = tc.norm(D - D_old)
-        print("Iteracion KSVD: ",j, "Diferencia en Diccionario: ",converg, " Error de reconstruc: ", tc.norm(Y - D @ X),end='\r')    # Parametro convergencia de D, o modificacion del diccionario
+        if verbose:
+            print("Iteracion KSVD: ",j, "Diferencia en Diccionario: ",converg, " Error de reconstruc: ", tc.norm(Y - D @ X))    # Parametro convergencia de D, o modificacion del diccionario
         if converg < 1e-6:
             break
-        # print("Iteracion KSVD: ",j, "Error: ",Y - tc.matmul(D, X))    # Parametro reconstruccion
+        if torch.any(torch.isnan(D)):
+            print("Error en la matriz D")
     print("\n")
     return D, X
 
@@ -118,7 +176,7 @@ class DASKsvd2:
         self.ntargets,self.countclass = tc.unique(self.targets, return_counts=True)
          
         self.ndataxit = int(tc.floor(tc.min(self.countclass)* p_percent)) 
-        self.natoms = self.r * X.shape[1]
+        self.natoms = int(self.r * X.shape[1])
 
         self.device = device
 
@@ -128,7 +186,10 @@ class DASKsvd2:
 
 
 
-    def fit(self,discriminadores=[1,0]):
+    def fit(self,discriminadores=[1,0], **kwargs):
+
+        omp_batch_size = kwargs.get("omp_batch_size", 2000)
+
         elems, m = self.X.shape
         probabilitydist = tc.ones(elems,device=self.device) / elems
 
@@ -148,7 +209,7 @@ class DASKsvd2:
             #self.dlmethod.fit(self.X[indices]) 
             #Phi = self.dlmethod.components_
             #gamma = self.ompmethod( self.X[indices],Phi ,n_nonzero_coefs=ceil(self.natoms*self.q) )
-            Phi, gamma = KSVD_gpu(self.X[indices].T, self.natoms, self.q, self.ItKsvd)
+            Phi, gamma = KSVD_gpu(self.X[indices].T, self.natoms, self.q, self.ItKsvd,omp_batch_size=omp_batch_size)
             #KSVD_gpu(Y, n_atoms, sparsity_level, n_iter)
 
 
@@ -237,11 +298,6 @@ class DASKsvd2:
             ###
             # -- Error de representacion
             ###
-            #term1 = errorinclass[priorclass[atm]]
-            #term2 = tc.matmul(represent[ind1, atm].reshape(-1, 1), dicc[atm].reshape(1, -1))
-            #fro_norm = tc.linalg.norm(term1 + term2, 'fro')
-            #result = fro_norm.sum() / nind1
-
             auxerrprior = tc.linalg.norm(errorinclass[priorclass[atm]]+ tc.matmul(represent[ind1, atm].reshape(-1, 1), dicc[atm].reshape(1, -1)),'fro').sum() / nind1 
             auxerrsecon = tc.linalg.norm(errorinclass[secondclass[atm]]+ tc.matmul(represent[ind2,atm].reshape(-1,1),dicc[atm].reshape(1,-1)),'fro').sum()/ nind2
             if auxerrprior > auxerrsecon:
