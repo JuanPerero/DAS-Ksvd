@@ -1,1 +1,4 @@
 ExtractorDatos.ipynb
+__pycache__/
+*.pyc
+*.pth
